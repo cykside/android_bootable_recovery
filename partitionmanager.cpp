@@ -1826,101 +1826,425 @@ int TWPartitionManager::Format_Data(void) {
 	return false;
 }
 
-int TWPartitionManager::Wipe_Media_From_Data(void) {
-	TWPartition* dat = Find_Partition_By_Path("/data");
-	string o_file, c_file, src, src_t, dest_t, src_ar_m, dst_ar_m, dest = "/tmp/pb/backup_wip";
-	src = "/sdcard/PBRP";
-	src_t = src + "/tools";
-	src_ar_m = src_t + "/aromafm";
-	dest_t = dest + "/tools";
-	dst_ar_m = dest_t + "/aromafm";
-	bool backed_up = false;
+namespace {
 
-	if (dat != NULL) {
-		if (!dat->Has_Data_Media) {
-			LOGERR("This device does not have /data/media\n");
+// Only recovery-owned PBRP files are staged into /tmp (tmpfs). Never copy
+// PBRP/BACKUPS (can be many GB), logs, or Screenshots into RAM.
+const char* const kPBRPPreservedEntries[] = {
+	"tools",
+	"theme",
+	"fonts",
+	".pbrps",
+	"pbrp.info",
+};
+const unsigned int kMaxCopyDepth = 32;
+
+class ScopedFd {
+public:
+	explicit ScopedFd(int fd = -1) : fd_(fd) {}
+	~ScopedFd() { Reset(); }
+
+	ScopedFd(const ScopedFd&) = delete;
+	ScopedFd& operator=(const ScopedFd&) = delete;
+
+	int get() const { return fd_; }
+
+	int CloseChecked() {
+		const int fd = fd_;
+		fd_ = -1;
+		if (fd < 0)
+			return 0;
+		// On Linux the fd is released even if close() returns EINTR; never retry.
+		if (close(fd) != 0 && errno != EINTR)
+			return -1;
+		return 0;
+	}
+
+private:
+	void Reset() {
+		if (fd_ >= 0) {
+			close(fd_);
+			fd_ = -1;
+		}
+	}
+
+	int fd_;
+};
+
+class ScopedDir {
+public:
+	explicit ScopedDir(DIR* dir = NULL) : dir_(dir) {}
+	~ScopedDir() {
+		if (dir_ != NULL)
+			closedir(dir_);
+	}
+
+	ScopedDir(const ScopedDir&) = delete;
+	ScopedDir& operator=(const ScopedDir&) = delete;
+
+	DIR* get() const { return dir_; }
+
+private:
+	DIR* dir_;
+};
+
+struct StagingGuard {
+	string root;
+	string dir;
+	bool keep;
+
+	StagingGuard(const string& root_path, const string& dir_path)
+		: root(root_path), dir(dir_path), keep(false) {}
+
+	~StagingGuard() {
+		if (keep)
+			return;
+		struct stat st;
+		if (lstat(dir.c_str(), &st) == 0) {
+			if (S_ISDIR(st.st_mode)) {
+				if (TWFunc::removeDir(dir, false) != 0)
+					LOGINFO("Unable to clean up staging directory '%s'\n", dir.c_str());
+			} else if (unlink(dir.c_str()) != 0) {
+				LOGINFO("Unable to remove staging path '%s': %s\n", dir.c_str(), strerror(errno));
+			}
+		}
+		if (rmdir(root.c_str()) != 0 && errno != ENOENT && errno != ENOTEMPTY && errno != EEXIST)
+			LOGINFO("Unable to remove staging root '%s': %s\n", root.c_str(), strerror(errno));
+	}
+};
+
+bool EnsureRealDirectory(const string& path, mode_t mode) {
+	struct stat st;
+	if (lstat(path.c_str(), &st) == 0) {
+		if (S_ISDIR(st.st_mode))
+			return true;
+		LOGERR("'%s' exists but is not a directory\n", path.c_str());
+		return false;
+	}
+	if (errno != ENOENT) {
+		LOGERR("Unable to stat '%s': %s\n", path.c_str(), strerror(errno));
+		return false;
+	}
+	if (mkdir(path.c_str(), mode) != 0) {
+		LOGERR("Unable to create directory '%s': %s\n", path.c_str(), strerror(errno));
+		return false;
+	}
+	return true;
+}
+
+bool WriteFully(int fd, const char* buf, size_t count) {
+	size_t written = 0;
+	while (written < count) {
+		const ssize_t ret = write(fd, buf + written, count - written);
+		if (ret < 0) {
+			if (errno == EINTR)
+				continue;
 			return false;
 		}
-		if (!dat->Mount(true)) return false;
-		dat->Make_Dir("/data/media", false);	// hack to prevent error after multiple wipes
-		gui_msg("wiping_datamedia=Wiping internal storage -- /data/media...");
-		Remove_MTP_Storage(dat->MTP_Storage_ID);
-		if (TWFunc::Path_Exists("/sdcard/PBRP/tools")) {
-			gui_msg("pb_bk=Creating Backup of PB Files -- /tmp/pb/backup_wip...");
-			if (TWFunc::Path_Exists(dest)) TWFunc::removeDir(dest, false);
-			if (!TWFunc::Path_Exists(dest)) {
-				TWFunc::Recursive_Mkdir(dest_t);
-				TWFunc::Recursive_Mkdir(dst_ar_m);
-			}
-			DIR* pdir = NULL;
-			pdir = opendir(src_t.c_str());
-			struct dirent* pent = NULL;
-			if (pdir == NULL) {
-				LOGINFO("Unable to open '%s'\n", src_t.c_str());
-			} else {
-				while (pent == readdir(pdir)) {
-					o_file = src_t + "/" + pent->d_name + "";
-					c_file = dest_t + "/" + pent->d_name + "";
-					TWFunc::copy_file(o_file, c_file, 0777);
-				}
-				closedir(pdir);
-				backed_up = true;
-			}
-
-			pdir = opendir(src_ar_m.c_str());
-			if (pdir == NULL) {
-				LOGINFO("Unable to open '%s'\n", src_ar_m.c_str());
-			} else {
-				while (pent == readdir(pdir)) {
-					o_file + src_ar_m + "/" + pent->d_name + "";
-					c_file = dst_ar_m + "/" + pent->d_name + "";
-					TWFunc::copy_file(o_file, c_file, 0777);
-				}
-				closedir(pdir);
-				backed_up = true;
-			}
-		} else {
-			gui_msg("pb_bk_no=No Tools of PBRP are detecting reflash the PBRP Package");
-			backed_up = false;
+		if (ret == 0) {
+			errno = EIO;
+			return false;
 		}
-		TWFunc::removeDir("/data/media", false);
-		dat->Recreate_Media_Folder(true);
-		Add_MTP_Storage(dat->MTP_Storage_ID);
+		written += static_cast<size_t>(ret);
+	}
+	return true;
+}
 
-		if (!TWFunc::Path_Exists(src_t) && backed_up) {
-			TWFunc::Recursive_Mkdir(src_ar_m);
-			TWFunc::Recursive_Mkdir(src_t);
-			DIR* pdir = NULL;
-			pdir = opendir(dest_t.c_str());
-			struct dirent* pent = NULL;
-			if (pdir == NULL) {
-				LOGINFO("Unable to open '%s'\n", dest_t.c_str());
-			}
-			while (pent == readdir(pdir)) {
-				o_file = src_t + "/" + pent->d_name + "";
-				c_file = dest_t + "/" + pent->d_name + "";
-				TWFunc::copy_file(c_file, o_file, 0777);
-			}
-			closedir(pdir);
+// Copies a regular file or directory tree without following symlinks or opening
+// special files (FIFOs/devices). Preserves rwx permission bits (including the
+// executable bit required by AromaFM binaries) and checks every I/O operation.
+bool CopyEntryChecked(const string& src, const string& dst, unsigned int depth = 0) {
+	if (depth > kMaxCopyDepth) {
+		LOGERR("Maximum directory depth exceeded while copying '%s'\n", src.c_str());
+		return false;
+	}
 
-			pdir = opendir(dst_ar_m.c_str());
-			if (pdir == NULL) {
-				LOGINFO("Unable to open '%s'\n", dst_ar_m.c_str());
+	struct stat st;
+	if (lstat(src.c_str(), &st) != 0) {
+		LOGERR("Unable to lstat '%s': %s\n", src.c_str(), strerror(errno));
+		return false;
+	}
+
+	if (S_ISDIR(st.st_mode)) {
+		ScopedDir dir(opendir(src.c_str()));
+		if (dir.get() == NULL) {
+			LOGERR("Unable to open directory '%s': %s\n", src.c_str(), strerror(errno));
+			return false;
+		}
+		// Create writable first; final permissions/ownership are applied after children.
+		if (!EnsureRealDirectory(dst, 0700))
+			return false;
+
+		for (;;) {
+			errno = 0;
+			struct dirent* pent = readdir(dir.get());
+			if (pent == NULL) {
+				if (errno != 0) {
+					LOGERR("Unable to read directory '%s': %s\n", src.c_str(), strerror(errno));
+					return false;
+				}
+				break;
 			}
-			while (pent == readdir(pdir)) {
-				o_file = src_ar_m + "/" + pent->d_name + "";
-				c_file = dst_ar_m + "/" + pent->d_name + "";
-				TWFunc::copy_file(c_file, o_file, 0777);
-			}
-			closedir(pdir);
+			if (strcmp(pent->d_name, ".") == 0 || strcmp(pent->d_name, "..") == 0)
+				continue;
+			if (!CopyEntryChecked(src + "/" + pent->d_name, dst + "/" + pent->d_name, depth + 1))
+				return false;
 		}
 
+		if (chown(dst.c_str(), st.st_uid, st.st_gid) != 0)
+			LOGINFO("Unable to preserve ownership on '%s': %s\n", dst.c_str(), strerror(errno));
+		if (chmod(dst.c_str(), st.st_mode & 0777) != 0) {
+			LOGERR("Unable to set permissions on '%s': %s\n", dst.c_str(), strerror(errno));
+			return false;
+		}
 		return true;
-	} else {
+	}
+
+	if (S_ISREG(st.st_mode)) {
+		ScopedFd in(open(src.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+		if (in.get() < 0) {
+			LOGERR("Unable to open '%s' for reading: %s\n", src.c_str(), strerror(errno));
+			return false;
+		}
+		struct stat fst;
+		if (fstat(in.get(), &fst) != 0 || !S_ISREG(fst.st_mode)) {
+			LOGERR("Source '%s' is no longer a readable regular file\n", src.c_str());
+			return false;
+		}
+
+		ScopedFd out(open(dst.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+		if (out.get() < 0) {
+			LOGERR("Unable to create '%s': %s\n", dst.c_str(), strerror(errno));
+			return false;
+		}
+
+		bool ok = true;
+		int saved_errno = 0;
+		char buf[65536];
+		for (;;) {
+			const ssize_t bytes = read(in.get(), buf, sizeof(buf));
+			if (bytes < 0) {
+				if (errno == EINTR)
+					continue;
+				saved_errno = errno;
+				ok = false;
+				break;
+			}
+			if (bytes == 0)
+				break;
+			if (!WriteFully(out.get(), buf, static_cast<size_t>(bytes))) {
+				saved_errno = errno;
+				ok = false;
+				break;
+			}
+		}
+
+		if (ok && fchown(out.get(), st.st_uid, st.st_gid) != 0)
+			LOGINFO("Unable to preserve ownership on '%s': %s\n", dst.c_str(), strerror(errno));
+		if (ok && fchmod(out.get(), st.st_mode & 0777) != 0) {
+			saved_errno = errno;
+			ok = false;
+		}
+		if (out.CloseChecked() != 0 && ok) {
+			saved_errno = errno;
+			ok = false;
+		}
+		if (!ok) {
+			unlink(dst.c_str());
+			LOGERR("Failed to copy '%s' to '%s': %s\n", src.c_str(), dst.c_str(), strerror(saved_errno));
+			return false;
+		}
+		return true;
+	}
+
+	LOGINFO("Skipping non-regular PBRP entry '%s'\n", src.c_str());
+	return true;
+}
+
+bool PrepareStagingDir(const string& staging_root, const string& staging_dir, const string& staging_pbrp) {
+	struct stat st;
+	if (lstat(staging_dir.c_str(), &st) == 0) {
+		if (S_ISDIR(st.st_mode)) {
+			if (TWFunc::removeDir(staging_dir, false) != 0 || lstat(staging_dir.c_str(), &st) == 0) {
+				LOGERR("Unable to clear stale staging directory '%s'\n", staging_dir.c_str());
+				return false;
+			}
+		} else if (unlink(staging_dir.c_str()) != 0) {
+			LOGERR("Unable to remove stale staging path '%s': %s\n", staging_dir.c_str(), strerror(errno));
+			return false;
+		}
+	} else if (errno != ENOENT) {
+		LOGERR("Unable to stat staging path '%s': %s\n", staging_dir.c_str(), strerror(errno));
+		return false;
+	}
+
+	return EnsureRealDirectory(staging_root, 0700) &&
+		EnsureRealDirectory(staging_dir, 0700) &&
+		EnsureRealDirectory(staging_pbrp, 0700);
+}
+
+} // namespace
+
+int TWPartitionManager::Wipe_Media_From_Data(void) {
+	TWPartition* dat = Find_Partition_By_Path("/data");
+	if (dat == NULL) {
 		gui_msg(Msg(msg::kError, "unable_to_locate=Unable to locate {1}.")("/data"));
 		return false;
 	}
-	return false;
+	if (!dat->Has_Data_Media) {
+		LOGERR("This device does not have /data/media\n");
+		return false;
+	}
+	if (!dat->Mount(true))
+		return false;
+
+	// Read from the real backing path (/data/media[/0]) instead of hardcoding
+	// /sdcard, which is the external card when TW_EXTERNAL_STORAGE_PATH=/sdcard.
+	if (dat->Storage_Path.empty()) {
+		dat->Storage_Path = "/data/media";
+		dat->Symlink_Path = dat->Storage_Path;
+	}
+	const string pbrp_src = dat->Storage_Path + "/PBRP";
+	const string staging_root = "/tmp/pb";
+	const string staging_dir = staging_root + "/backup_wip";
+	const string staging_pbrp = staging_dir + "/PBRP";
+
+	std::vector<string> entries_to_save;
+	for (size_t i = 0; i < sizeof(kPBRPPreservedEntries) / sizeof(kPBRPPreservedEntries[0]); ++i) {
+		const string path = pbrp_src + "/" + kPBRPPreservedEntries[i];
+		struct stat st;
+		if (lstat(path.c_str(), &st) == 0) {
+			entries_to_save.push_back(kPBRPPreservedEntries[i]);
+		} else if (errno != ENOENT) {
+			LOGERR("Unable to stat '%s': %s; aborting wipe\n", path.c_str(), strerror(errno));
+			return false;
+		}
+	}
+
+	if (TWFunc::Path_Exists(pbrp_src + "/tools"))
+		gui_msg("pb_bk=Creating Backup of PB Files -- /tmp/pb/backup_wip...");
+	else
+		gui_msg("pb_bk_no=No Tools of PBRP are detecting reflash the PBRP Package");
+
+	StagingGuard staging_guard(staging_root, staging_dir);
+	if (!entries_to_save.empty()) {
+		if (!PrepareStagingDir(staging_root, staging_dir, staging_pbrp)) {
+			gui_msg(Msg(msg::kError, "pb_wipe_backup_failed=Failed to back up PBRP files. Internal storage was NOT wiped."));
+			return false;
+		}
+		for (const string& entry : entries_to_save) {
+			if (!CopyEntryChecked(pbrp_src + "/" + entry, staging_pbrp + "/" + entry)) {
+				LOGERR("Backup of PBRP entry '%s' failed; /data/media was not touched\n", entry.c_str());
+				gui_msg(Msg(msg::kError, "pb_wipe_backup_failed=Failed to back up PBRP files. Internal storage was NOT wiped."));
+				return false;
+			}
+		}
+		sync();
+	}
+
+	gui_msg("wiping_datamedia=Wiping internal storage -- /data/media...");
+
+	// Remove MTP and detach the bind mount (/sdcard or /emmc) before deleting
+	// /data/media, otherwise rmdir("/data/media/0") fails with EBUSY.
+	const bool was_mtp_enabled = (mtppid > 0 && dat->MTP_Storage_ID > 0);
+	if (was_mtp_enabled)
+		Remove_MTP_Storage(dat->MTP_Storage_ID);
+	if (!dat->Symlink_Mount_Point.empty() &&
+			umount2(dat->Symlink_Mount_Point.c_str(), MNT_DETACH) != 0 &&
+			errno != EINVAL && errno != ENOENT) {
+		LOGERR("Unable to unmount '%s': %s\n", dat->Symlink_Mount_Point.c_str(), strerror(errno));
+		if (was_mtp_enabled)
+			Add_MTP_Storage(dat->MTP_Storage_ID);
+		gui_msg(Msg(msg::kError, "pb_wipe_media_failed=Failed to wipe /data/media completely."));
+		return false;
+	}
+
+	// Pass skipParent=false so /data/media itself is removed and recreated with
+	// proper metadata by Recreate_Media_Folder(true).
+	const int remove_ret = TWFunc::Path_Exists("/data/media") ? TWFunc::removeDir("/data/media", false) : 0;
+	const int remove_errno = errno;
+	if (remove_ret != 0 || TWFunc::Path_Exists("/data/media")) {
+		LOGERR("Failed to remove /data/media (ret=%d): %s\n", remove_ret, strerror(remove_errno));
+		if (!dat->Symlink_Mount_Point.empty())
+			dat->Bind_Mount(false);
+		if (was_mtp_enabled)
+			Add_MTP_Storage(dat->MTP_Storage_ID);
+		gui_msg(Msg(msg::kError, "pb_wipe_media_failed=Failed to wipe /data/media completely."));
+		staging_guard.keep = !entries_to_save.empty();
+		return false;
+	}
+
+	dat->Recreate_Media_Folder(true);
+
+	// Recreate_Media_Folder() returns void and skips Storage_Path if
+	// tw_internal_path is unset (e.g. after FDE decryption); verify explicitly.
+	bool recreate_ok = dat->Is_Mounted() || dat->Mount(true);
+	if (recreate_ok && !TWFunc::Path_Exists("/data/media")) {
+		recreate_ok = EnsureRealDirectory("/data/media", 0770);
+		if (recreate_ok)
+			tw_set_default_metadata("/data/media");
+	}
+	if (recreate_ok && !TWFunc::Path_Exists(dat->Storage_Path)) {
+		recreate_ok = EnsureRealDirectory(dat->Storage_Path, 0770);
+		if (recreate_ok)
+			tw_set_default_metadata(dat->Storage_Path.c_str());
+	}
+	if (!recreate_ok) {
+		LOGERR("Unable to recreate '%s' after wipe\n", dat->Storage_Path.c_str());
+		gui_msg(Msg(msg::kError, "recreate_folder_err=Unable to recreate {1} folder.")(dat->Storage_Path));
+		staging_guard.keep = !entries_to_save.empty();
+		if (staging_guard.keep)
+			LOGERR("Staged PBRP files kept at '%s'\n", staging_dir.c_str());
+		return false;
+	}
+	if (dat->Storage_Path != "/data/media")
+		DataManager::SetValue(TW_INTERNAL_PATH, dat->Storage_Path);
+
+	// Ensure the bind mount points to the newly created Storage_Path inode.
+	if (!dat->Symlink_Mount_Point.empty()) {
+		umount2(dat->Symlink_Mount_Point.c_str(), MNT_DETACH);
+		if (!dat->Bind_Mount(false))
+			LOGERR("Unable to re-bind '%s' to '%s'\n", dat->Symlink_Mount_Point.c_str(), dat->Symlink_Path.c_str());
+	}
+	if (was_mtp_enabled)
+		Add_MTP_Storage(dat->MTP_Storage_ID);
+
+	if (!entries_to_save.empty()) {
+		const string pbrp_dst = dat->Storage_Path + "/PBRP";
+		bool restore_ok = EnsureRealDirectory(pbrp_dst, 0775);
+		for (const string& entry : entries_to_save) {
+			if (!restore_ok)
+				break;
+			restore_ok = CopyEntryChecked(staging_pbrp + "/" + entry, pbrp_dst + "/" + entry);
+		}
+		if (!restore_ok) {
+			LOGERR("Failed to restore PBRP files to '%s'; staged copy kept at '%s'\n",
+				pbrp_dst.c_str(), staging_dir.c_str());
+			gui_msg(Msg(msg::kError, "pb_wipe_restore_failed=Internal storage wiped, but restoring PBRP files failed. Staged copy kept in /tmp/pb/backup_wip."));
+			staging_guard.keep = true;
+			return false;
+		}
+	}
+
+#ifndef TW_OEM_BUILD
+	// Match GUIAction::wipe(): if settings lived on internal storage, make sure
+	// the PBRP folder exists and persist current settings back to .pbrps.
+	const string settings_path = DataManager::GetSettingsStoragePath();
+	if (!settings_path.empty() &&
+			(settings_path == dat->Storage_Path || settings_path == dat->Symlink_Mount_Point ||
+			 settings_path.find(dat->Storage_Path + "/") == 0 ||
+			 settings_path == "/data/media" || settings_path.find("/data/media/") == 0)) {
+		const string settings_pbrp = settings_path + "/PBRP";
+		if (EnsureRealDirectory(settings_pbrp, 0775)) {
+			if (DataManager::Flush() != 0)
+				LOGERR("Unable to save settings after wiping internal storage\n");
+		} else {
+			LOGERR("Unable to recreate PBRP settings folder '%s'\n", settings_pbrp.c_str());
+		}
+	}
+#endif
+
+	return true;
 }
 
 int TWPartitionManager::Repair_By_Path(string Path, bool Display_Error) {
