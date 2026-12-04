@@ -17,6 +17,7 @@
 */
 
 
+#include <errno.h>
 #include <fcntl.h>
 #include <string>
 #include <unistd.h>
@@ -215,16 +216,28 @@ bool twrpDigestDriver::Make_Digest(string Full_Filename) {
 }
 
 bool twrpDigestDriver::stream_file_to_digest(string filename, twrpDigest* digest) {
-	char buf[4096];
-	int bytes;
+	/* 1 MiB TLS buffer (not on the small pthread stack) cuts read() syscalls by 256x. */
+	static __thread unsigned char buf[1024 * 1024];
+	ssize_t bytes;
 
-	int fd = open(filename.c_str(), O_RDONLY);
+	int fd = open(filename.c_str(), O_RDONLY | O_CLOEXEC);
 	if (fd < 0) {
 		return false;
 	}
-	while ((bytes = read(fd, &buf, sizeof(buf))) != 0) {
-		digest->update((unsigned char*)buf, bytes);
+	for (;;) {
+		bytes = read(fd, buf, sizeof(buf));
+		if (bytes > 0) {
+			digest->update(buf, (size_t)bytes);
+			continue;
+		}
+		if (bytes == 0)
+			break;
+		if (errno == EINTR)
+			continue;
+		close(fd);
+		return false;
 	}
-	close(fd);
+	if (close(fd) != 0)
+		return false;
 	return true;
 }

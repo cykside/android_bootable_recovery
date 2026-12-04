@@ -313,6 +313,9 @@ int ino_hash(ino_t *inode);
 /* create any necessary dirs */
 int mkdirhier(char *path);
 
+/* Release calling thread's libtar I/O buffers and mkdirhier directory cache. */
+void libtar_free_thread_cache(void);
+
 /* calculate header checksum */
 int th_crc_calc(TAR *t);
 

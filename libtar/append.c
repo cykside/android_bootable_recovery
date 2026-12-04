@@ -364,6 +364,39 @@ tar_append_eof(TAR *t)
 }
 
 
+#define TAR_APPEND_IO_SIZE (1024U * 1024U) /* 1 MiB, exact multiple of T_BLOCKSIZE */
+static __thread unsigned char *append_iobuf = NULL;
+
+void
+tar_append_free_thread_buffer(void)
+{
+	free(append_iobuf);
+	append_iobuf = NULL;
+}
+
+static int
+tar_read_full(int fd, unsigned char *buf, size_t len)
+{
+	size_t got = 0;
+	while (got < len)
+	{
+		ssize_t r = read(fd, buf + got, len - got);
+		if (r < 0)
+		{
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (r == 0)
+		{
+			errno = EINVAL; /* file shrank while being backed up */
+			return -1;
+		}
+		got += (size_t)r;
+	}
+	return 0;
+}
+
 /* add file contents to a tarchive */
 int
 tar_append_regfile(TAR *t, const char *realname)
@@ -373,6 +406,7 @@ tar_append_regfile(TAR *t, const char *realname)
 	int64_t i, size;
 	ssize_t j;
 	int rv = -1;
+	int saved_errno;
 
 #if defined(O_BINARY)
 	filefd = open(realname, O_RDONLY|O_BINARY);
@@ -388,33 +422,70 @@ tar_append_regfile(TAR *t, const char *realname)
 	}
 
 	size = th_get_size(t);
-	for (i = size; i > T_BLOCKSIZE; i -= T_BLOCKSIZE)
-	{
-		j = read(filefd, &block, T_BLOCKSIZE);
-		if (j != T_BLOCKSIZE)
-		{
-			if (j != -1)
-				errno = EINVAL;
-			goto fail;
-		}
-		if (tar_block_write(t, &block) == -1)
-			goto fail;
-	}
+	if (append_iobuf == NULL && size > T_BLOCKSIZE)
+		append_iobuf = (unsigned char *)malloc(TAR_APPEND_IO_SIZE);
 
-	if (i > 0)
+	if (append_iobuf != NULL)
 	{
-		j = read(filefd, &block, i);
-		if (j == -1)
-			goto fail;
-		memset(&(block[i]), 0, T_BLOCKSIZE - i);
-		if (tar_block_write(t, &block) == -1)
-			goto fail;
+		/* Read source file in up to 1 MiB chunks, then emit 512-byte tar blocks
+		   from memory. Produces the exact same archive byte stream with ~2048x
+		   fewer read() syscalls on large files. */
+		for (i = size; i > 0; )
+		{
+			size_t want = (i > (int64_t)TAR_APPEND_IO_SIZE) ? TAR_APPEND_IO_SIZE : (size_t)i;
+			size_t off = 0;
+
+			if (tar_read_full(filefd, append_iobuf, want) != 0)
+				goto fail;
+
+			while (off < want)
+			{
+				if (want - off >= T_BLOCKSIZE)
+				{
+					if (tar_block_write(t, append_iobuf + off) == -1)
+						goto fail;
+					off += T_BLOCKSIZE;
+				}
+				else
+				{
+					size_t tail = want - off;
+					memcpy(block, append_iobuf + off, tail);
+					memset(block + tail, 0, T_BLOCKSIZE - tail);
+					if (tar_block_write(t, &block) == -1)
+						goto fail;
+					off = want;
+				}
+			}
+			i -= (int64_t)want;
+		}
+	}
+	else
+	{
+		for (i = size; i > T_BLOCKSIZE; i -= T_BLOCKSIZE)
+		{
+			if (tar_read_full(filefd, (unsigned char *)block, T_BLOCKSIZE) != 0)
+				goto fail;
+			if (tar_block_write(t, &block) == -1)
+				goto fail;
+		}
+
+		if (i > 0)
+		{
+			j = read(filefd, &block, i);
+			if (j == -1)
+				goto fail;
+			memset(&(block[i]), 0, T_BLOCKSIZE - i);
+			if (tar_block_write(t, &block) == -1)
+				goto fail;
+		}
 	}
 
 	/* success! */
 	rv = 0;
 fail:
+	saved_errno = errno;
 	close(filefd);
+	errno = saved_errno;
 
 	return rv;
 }

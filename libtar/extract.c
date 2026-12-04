@@ -14,6 +14,7 @@
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/param.h>
 #include <sys/types.h>
@@ -208,6 +209,40 @@ tar_extract_file(TAR *t, const char *realname, const char *prefix, const int *pr
 }
 
 
+#define TAR_EXTRACT_IO_SIZE (1024U * 1024U) /* 1 MiB = 2048 * T_BLOCKSIZE */
+static __thread unsigned char *extract_iobuf = NULL;
+
+void
+tar_extract_free_thread_buffer(void)
+{
+	free(extract_iobuf);
+	extract_iobuf = NULL;
+}
+
+static int
+tar_write_all(int fd, const void *buf, size_t len)
+{
+	const unsigned char *p = (const unsigned char *)buf;
+	size_t written = 0;
+	while (written < len)
+	{
+		ssize_t w = write(fd, p + written, len - written);
+		if (w < 0)
+		{
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (w == 0)
+		{
+			errno = EIO;
+			return -1;
+		}
+		written += (size_t)w;
+	}
+	return 0;
+}
+
 /* extract regular file */
 int
 tar_extract_regfile(TAR *t, const char *realname, const int *progress_fd)
@@ -218,6 +253,9 @@ tar_extract_regfile(TAR *t, const char *realname, const int *progress_fd)
 	char buf[T_BLOCKSIZE];
 	const char *filename;
 	char *pn;
+	size_t out_loc = 0;
+	unsigned long long pending_progress = 0;
+	int saved_errno;
 
 #ifdef DEBUG
 	LOG("  ==> tar_extract_regfile(realname=\"%s\")\n", realname);
@@ -252,29 +290,80 @@ tar_extract_regfile(TAR *t, const char *realname, const int *progress_fd)
 		return -1;
 	}
 
-	/* extract the file */
+	if (extract_iobuf == NULL && size > T_BLOCKSIZE)
+		extract_iobuf = (unsigned char *)malloc(TAR_EXTRACT_IO_SIZE);
+
+	/*
+	 * Batch output writes into up to 1 MiB chunks and report progress in
+	 * >=1 MiB increments (flushing any remainder at the end of each file).
+	 * The reported byte total (T_BLOCKSIZE per tar block) is unchanged.
+	 */
 	for (i = size; i > 0; i -= T_BLOCKSIZE)
 	{
-		k = tar_block_read(t, buf);
-		if (k != T_BLOCKSIZE)
+		if (extract_iobuf != NULL && i > T_BLOCKSIZE &&
+		    out_loc + T_BLOCKSIZE <= TAR_EXTRACT_IO_SIZE)
 		{
-			if (k != -1)
-				errno = EINVAL;
-			close(fdout);
-			return -1;
-		}
-
-		/* write block to output file */
-		if (write(fdout, buf,
-			  ((i > T_BLOCKSIZE) ? T_BLOCKSIZE : i)) == -1)
-		{
-			close(fdout);
-			return -1;
+			k = tar_block_read(t, extract_iobuf + out_loc);
+			if (k != T_BLOCKSIZE)
+			{
+				if (k != -1)
+					errno = EINVAL;
+				goto fail;
+			}
+			out_loc += T_BLOCKSIZE;
 		}
 		else
 		{
-			if (*progress_fd != 0)
-				write(*progress_fd, &progress_size, sizeof(progress_size));
+			k = tar_block_read(t, buf);
+			if (k != T_BLOCKSIZE)
+			{
+				if (k != -1)
+					errno = EINVAL;
+				goto fail;
+			}
+			if (extract_iobuf == NULL)
+			{
+				if (tar_write_all(fdout, buf,
+				    (i > T_BLOCKSIZE) ? T_BLOCKSIZE : (size_t)i) != 0)
+					goto fail;
+			}
+			else if (i > T_BLOCKSIZE)
+			{
+				if (out_loc > 0 && tar_write_all(fdout, extract_iobuf, out_loc) != 0)
+					goto fail;
+				out_loc = 0;
+				memcpy(extract_iobuf, buf, T_BLOCKSIZE);
+				out_loc = T_BLOCKSIZE;
+			}
+			else
+			{
+				/* Final (possibly partial) block; out_loc <= IO_SIZE - T_BLOCKSIZE. */
+				memcpy(extract_iobuf + out_loc, buf, (size_t)i);
+				out_loc += (size_t)i;
+			}
+		}
+
+		pending_progress += (unsigned long long)T_BLOCKSIZE;
+
+		if (extract_iobuf != NULL &&
+		    (out_loc == TAR_EXTRACT_IO_SIZE || i <= T_BLOCKSIZE))
+		{
+			if (out_loc > 0 && tar_write_all(fdout, extract_iobuf, out_loc) != 0)
+				goto fail;
+			out_loc = 0;
+		}
+
+		if (progress_fd != NULL && *progress_fd > 0 &&
+		    (pending_progress >= TAR_EXTRACT_IO_SIZE || i <= T_BLOCKSIZE))
+		{
+			unsigned long long fs = pending_progress;
+			ssize_t w;
+			saved_errno = errno;
+			do {
+				w = write(*progress_fd, &fs, sizeof(fs));
+			} while (w < 0 && errno == EINTR);
+			errno = saved_errno;
+			pending_progress = 0;
 		}
 	}
 
@@ -287,6 +376,11 @@ tar_extract_regfile(TAR *t, const char *realname, const int *progress_fd)
 #endif
 
 	return 0;
+fail:
+	saved_errno = errno;
+	close(fdout);
+	errno = saved_errno;
+	return -1;
 }
 
 

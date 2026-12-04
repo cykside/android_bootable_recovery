@@ -13,6 +13,9 @@
 #include <internal.h>
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
 #include <sys/param.h>
 #include <errno.h>
 #include <linux/capability.h>
@@ -69,10 +72,86 @@ ino_hash(ino_t *inode)
 
 
 /*
+ * Thread-local cache of directory prefixes already created or verified as real
+ * directories (not symlinks) by mkdirhier(). Restoring /data touches hundreds of
+ * thousands of files under shared parent directories; skipping redundant
+ * mkdir() -> EEXIST calls on known directories removes millions of syscalls
+ * without changing extraction semantics. Bounded to 4096 entries per thread.
+ */
+#define MKDIR_CACHE_SLOTS 8192U
+static __thread char *mkdir_cache[MKDIR_CACHE_SLOTS];
+static __thread unsigned mkdir_cache_count = 0;
+
+static size_t
+mkdir_cache_hash(const char *s)
+{
+	uint64_t h = 14695981039346656037ULL; /* FNV-1a 64-bit */
+	while (*s != '\0')
+	{
+		h ^= (unsigned char)*s++;
+		h *= 1099511628211ULL;
+	}
+	return (size_t)(h & (MKDIR_CACHE_SLOTS - 1));
+}
+
+static int
+mkdir_cache_contains(const char *path)
+{
+	size_t idx = mkdir_cache_hash(path);
+	unsigned probes;
+	for (probes = 0; probes < MKDIR_CACHE_SLOTS; probes++)
+	{
+		const char *entry = mkdir_cache[idx];
+		if (entry == NULL)
+			return 0;
+		if (strcmp(entry, path) == 0)
+			return 1;
+		idx = (idx + 1) & (MKDIR_CACHE_SLOTS - 1);
+	}
+	return 0;
+}
+
+static void
+mkdir_cache_insert(const char *path)
+{
+	size_t idx;
+	if (mkdir_cache_contains(path))
+		return;
+	if (mkdir_cache_count >= MKDIR_CACHE_SLOTS / 2)
+		mkdirhier_free_cache();
+	idx = mkdir_cache_hash(path);
+	while (mkdir_cache[idx] != NULL)
+		idx = (idx + 1) & (MKDIR_CACHE_SLOTS - 1);
+	mkdir_cache[idx] = strdup(path);
+	if (mkdir_cache[idx] != NULL)
+		mkdir_cache_count++;
+}
+
+void
+mkdirhier_free_cache(void)
+{
+	unsigned i;
+	for (i = 0; i < MKDIR_CACHE_SLOTS; i++)
+	{
+		free(mkdir_cache[i]);
+		mkdir_cache[i] = NULL;
+	}
+	mkdir_cache_count = 0;
+}
+
+void
+libtar_free_thread_cache(void)
+{
+	tar_append_free_thread_buffer();
+	tar_extract_free_thread_buffer();
+	mkdirhier_free_cache();
+}
+
+/*
 ** mkdirhier() - create all directories in a given path
 ** returns:
-**	0			success
-**	1			all directories already exist
+**	0		success
+**	1		all directories already exist
 **	-1 (and sets errno)	error
 */
 int
@@ -82,7 +161,7 @@ mkdirhier(char *path)
 	char *dirp, *nextp = src;
 	int retval = 1;
 
-	if (strlcpy(src, path, sizeof(src)) > sizeof(src))
+	if (strlcpy(src, path, sizeof(src)) >= sizeof(src))
 	{
 		errno = ENAMETOOLONG;
 		return -1;
@@ -100,13 +179,23 @@ mkdirhier(char *path)
 			strcat(dst, "/");
 		strcat(dst, dirp);
 
+		if (mkdir_cache_contains(dst))
+			continue;
+
 		if (mkdir(dst, 0777) == -1)
 		{
+			struct stat st;
 			if (errno != EEXIST)
 				return -1;
+			/* Only cache real directories; never cache symlinks/other types. */
+			if (lstat(dst, &st) == 0 && S_ISDIR(st.st_mode))
+				mkdir_cache_insert(dst);
 		}
 		else
+		{
+			mkdir_cache_insert(dst);
 			retval = 0;
+		}
 	}
 
 	return retval;

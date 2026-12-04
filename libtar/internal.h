@@ -15,3 +15,8 @@
 
 #include <libtar.h>
 
+/* Per-file TLS cleanup helpers called by libtar_free_thread_cache(). */
+void tar_append_free_thread_buffer(void);
+void tar_extract_free_thread_buffer(void);
+void mkdirhier_free_cache(void);
+

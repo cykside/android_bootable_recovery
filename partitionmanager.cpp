@@ -925,7 +925,8 @@ bool TWPartitionManager::Backup_Partition(PartitionSettings* part_settings) {
 	time(&start);
 
 	if (part_settings->Part->Backup(part_settings, &tar_fork_pid)) {
-		sync();
+		/* One global sync persists the backup; a second back-to-back sync only
+		   stalls on unrelated filesystems before Make_Digest reads page cache. */
 		sync();
 		string Full_Filename =
 				part_settings->Backup_Folder + "/" + part_settings->Part->Backup_FileName;
