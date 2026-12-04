@@ -119,8 +119,8 @@ tar_extract_file(TAR *t, const char *realname, const char *prefix, const int *pr
 #ifdef LIBTAR_FILE_HASH
 	char *lnp;
 	char *pn;
-	int pathname_len;
-	int realname_len;
+	size_t pathname_len;
+	size_t realname_len;
 #endif
 
 	if (t->options & TAR_NOOVERWRITE)
@@ -197,8 +197,11 @@ tar_extract_file(TAR *t, const char *realname, const char *prefix, const int *pr
 	       "value=\"%s\"\n", pn, realname);
 #endif
 	if (libtar_hash_add(t->h, lnp) != 0)
+	{
+		free(lnp);
 		return -1;
-	free(lnp);
+	}
+	/* lnp is owned by t->h and freed in tar_close(). */
 #endif
 
 	return 0;
@@ -322,11 +325,15 @@ int
 tar_extract_hardlink(TAR * t, const char *realname, const char *prefix)
 {
 	const char *filename;
+	const char *linkname;
+	const char *linktgt = NULL;
+	char linkname_buf[T_NAMELEN + 1];
+	char *allocated_tgt = NULL;
 	char *pn;
-	char *linktgt = NULL;
-	char *newtgt = NULL;
 	char *lnp;
+	size_t linkname_len, prefix_len, alloc_len;
 	libtar_hashptr_t hp;
+	int link_errno;
 
 	if (!TH_ISLNK(t))
 	{
@@ -336,31 +343,75 @@ tar_extract_hardlink(TAR * t, const char *realname, const char *prefix)
 
 	pn = th_get_pathname(t);
 	filename = (realname ? realname : pn);
+	if (filename == NULL)
+		return -1;
 	if (mkdirhier(dirname(filename)) == -1)
 		return -1;
 	if (unlink(filename) == -1 && errno != ENOENT)
 		return -1;
-	libtar_hashptr_reset(&hp);
-	if (libtar_hash_getkey(t->h, &hp, th_get_linkname(t),
-			       (libtar_matchfunc_t)libtar_str_match) != 0)
-	{
-		lnp = (char *)libtar_hashptr_data(&hp);
-		linktgt = &lnp[strlen(lnp) + 1];
-	}
-	else
-		linktgt = th_get_linkname(t);
 
-	newtgt = strdup(linktgt);
-	sprintf(linktgt, "%s/%s", prefix, newtgt);
+	/* th_buf.linkname may occupy all 100 bytes without a NUL terminator. */
+	if (t->th_buf.gnu_longlink != NULL)
+		linkname = t->th_buf.gnu_longlink;
+	else
+	{
+		linkname_len = strnlen(t->th_buf.linkname, sizeof(t->th_buf.linkname));
+		memcpy(linkname_buf, t->th_buf.linkname, linkname_len);
+		linkname_buf[linkname_len] = '\0';
+		linkname = linkname_buf;
+	}
+
+	if (t->h != NULL)
+	{
+		libtar_hashptr_reset(&hp);
+		if (libtar_hash_getkey(t->h, &hp, (void *)linkname,
+				       (libtar_matchfunc_t)libtar_str_match) != 0)
+		{
+			lnp = (char *)libtar_hashptr_data(&hp);
+			/* Already-extracted path from tar_extract_file(); includes prefix. */
+			linktgt = &lnp[strlen(lnp) + 1];
+		}
+	}
+
+	if (linktgt == NULL)
+	{
+		linkname_len = strlen(linkname);
+		if (prefix != NULL)
+		{
+			prefix_len = strlen(prefix);
+			if (prefix_len > SIZE_MAX - linkname_len - 2)
+			{
+				errno = EOVERFLOW;
+				return -1;
+			}
+			alloc_len = prefix_len + linkname_len + 2;
+			allocated_tgt = (char *)malloc(alloc_len);
+			if (allocated_tgt == NULL)
+				return -1;
+			snprintf(allocated_tgt, alloc_len, "%s/%s", prefix, linkname);
+		}
+		else
+		{
+			allocated_tgt = strdup(linkname);
+			if (allocated_tgt == NULL)
+				return -1;
+		}
+		linktgt = allocated_tgt;
+	}
 
 	LOG("  ==> extracting: %s (link to %s)\n", filename, linktgt);
 
 	if (link(linktgt, filename) == -1)
 	{
-		fprintf(stderr, "tar_extract_hardlink(): failed restore of hardlink '%s' but returning as if nothing bad happened\n", filename);
+		link_errno = errno;
+		fprintf(stderr, "tar_extract_hardlink(): failed restore of hardlink '%s' to '%s': %s (continuing)\n",
+			filename, linktgt, strerror(link_errno));
+		free(allocated_tgt);
+		errno = link_errno;
 		return 0; // Used to be -1
 	}
 
+	free(allocated_tgt);
 	return 0;
 }
 
